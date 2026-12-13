@@ -4,7 +4,9 @@ Raw colonoscopy images are large (up to 1920x1072) and decoding them every epoch
 is the main bottleneck on a laptop. Each dataset is therefore resized once to
 `img_size` x `img_size` and cached as a single .npz that is loaded into RAM.
 """
+import hashlib
 import os
+import tempfile
 from pathlib import Path
 
 os.environ.setdefault("NO_ALBUMENTATIONS_UPDATE", "1")
@@ -24,8 +26,19 @@ STD = (0.229, 0.224, 0.225)
 def list_pairs(root):
     """Return sorted [(stem, image_path, mask_path)] for a folder with images/ and masks/."""
     root = Path(root)
-    images = {p.stem: p for p in (root / "images").iterdir() if p.suffix.lower() in IMG_EXTS}
-    masks = {p.stem: p for p in (root / "masks").iterdir() if p.suffix.lower() in IMG_EXTS}
+    def indexed(folder):
+        files = {}
+        for path in folder.iterdir():
+            if path.is_file() and path.suffix.lower() in IMG_EXTS:
+                if path.stem in files:
+                    raise ValueError(f"Duplicate image ID in {folder}: {path.stem}")
+                files[path.stem] = path
+        return files
+
+    images, masks = indexed(root / "images"), indexed(root / "masks")
+    if images.keys() != masks.keys():
+        raise ValueError(f"Unpaired files in {root}: missing masks {sorted(images.keys() - masks.keys())}, "
+                         f"missing images {sorted(masks.keys() - images.keys())}")
     stems = sorted(images.keys() & masks.keys())
     if not stems:
         raise FileNotFoundError(f"No image/mask pairs found under {root}")
@@ -35,12 +48,17 @@ def list_pairs(root):
 def load_arrays(root, img_size, cache_dir="data/cache"):
     """Load a dataset as (names, images[N,H,W,3] uint8 RGB, masks[N,H,W] uint8 in {0,1})."""
     root = Path(root)
-    cache = Path(cache_dir) / f"{root.name}_{img_size}.npz"
-    if cache.exists():
-        d = np.load(cache, allow_pickle=False)
-        return list(d["names"]), d["images"], d["masks"]
-
     pairs = list_pairs(root)
+    signature = hashlib.sha256(os.fsencode(root.resolve()))
+    for _, image, mask in pairs:
+        for path in (image, mask):
+            stat = path.stat()
+            signature.update(repr((path.name, stat.st_size, stat.st_mtime_ns)).encode())
+    cache = Path(cache_dir) / f"{root.name}_{img_size}_{signature.hexdigest()[:20]}.npz"
+    if cache.exists():
+        with np.load(cache, allow_pickle=False) as d:
+            return list(d["names"]), d["images"], d["masks"]
+
     print(f"Caching {len(pairs)} images from {root} at {img_size}x{img_size} -> {cache}")
     images = np.zeros((len(pairs), img_size, img_size, 3), np.uint8)
     masks = np.zeros((len(pairs), img_size, img_size), np.uint8)
@@ -52,7 +70,15 @@ def load_arrays(root, img_size, cache_dir="data/cache"):
         masks[i] = cv2.resize(mask, (img_size, img_size), interpolation=cv2.INTER_AREA) > 127
     names = [p[0] for p in pairs]
     cache.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(cache, names=np.array(names), images=images, masks=masks)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            np.savez(tmp, names=np.array(names), images=images, masks=masks)
+        tmp_path.replace(cache)
+    finally:
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
     return names, images, masks
 
 

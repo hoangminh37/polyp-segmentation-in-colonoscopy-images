@@ -52,6 +52,7 @@ def collect():
         m = json.loads(path.read_text())
         prefix, seed = split_name(m["run"])
         rows.append({"run": m["run"], "prefix": prefix, "seed": seed, "dataset": m["dataset"],
+                     "empty_prediction_positive_images": m.get("empty_prediction_positive_images"),
                      **{k: m["mean"][k] for k in METRICS}, "params_M": m["params_millions"],
                      "cpu_ms": m["latency_ms"].get("cpu"), "gpu_ms": m["latency_ms"].get("mps", m["latency_ms"].get("cuda"))})
     return pd.DataFrame(rows)
@@ -110,7 +111,12 @@ def size_analysis(df_runs, dataset, data_dir, split):
     return series, categories
 
 
+def group_runs(group, df):
+    return df if group == "main" else df[df.seed == 42]
+
+
 def report_group(group, df, md, figures):
+    df = group_runs(group, df)
     spec = GROUPS[group]
     labels = {p: (MAIN[p][0] if group == "main" else spec[p][0]) for p in spec}
     table = aggregate(df, list(spec), labels, IN_DOMAIN)
@@ -161,6 +167,31 @@ def report_group(group, df, md, figures):
 def report_main_extras(df, labels, out, md, figures):
     done = [p for p in MAIN if (RUNS / f"{p}_s42" / f"metrics_{IN_DOMAIN}.json").exists()]
     runs42 = [(p, f"{p}_s42") for p in done]
+
+    # Resample paired image differences, averaging over matched seeds first.
+    left, right = "segformer_b2", "deeplabv3plus_r34"
+    test = df[df.dataset == IN_DOMAIN]
+    shared = sorted(set(test[test.prefix == left].seed) & set(test[test.prefix == right].seed))
+    differences = []
+    for seed in shared:
+        pair = []
+        for prefix in (left, right):
+            csv = RUNS / f"{prefix}_s{seed}" / f"per_image_{IN_DOMAIN}.csv"
+            pair.append(pd.read_csv(csv).set_index("image").dice.sort_index())
+        if not pair[0].index.equals(pair[1].index) or not pair[0].index.is_unique:
+            raise ValueError("Paired Dice comparison requires the same unique test images")
+        differences.append(pair[0] - pair[1])
+    if differences:
+        values = pd.concat(differences, axis=1)
+        if values.isna().any().any():
+            raise ValueError("Test image IDs differ across seeds")
+        delta = values.mean(axis=1).to_numpy()
+        boot = np.random.default_rng(42).choice(delta, (10000, len(delta))).mean(axis=1)
+        low, high = np.quantile(boot, [0.025, 0.975])
+        md.append(f"SegFormer minus DeepLabV3+ on Kvasir: mean Dice difference {delta.mean():+.4f}, "
+                  f"paired image-bootstrap 95% interval [{low:+.4f}, {high:+.4f}]. "
+                  f"Computed on {len(delta)} test images after averaging paired differences over "
+                  f"{len(shared)} matched seeds (10,000 resamples).\n")
 
     # in-domain vs external
     ext = df[(df.dataset == "clinicdb") & (df.seed == 42) & df.prefix.isin(done)].set_index("prefix")
@@ -249,6 +280,16 @@ def main():
     figures = []
     for group in GROUPS:
         report_group(group, df, md, figures)
+    if df.empty_prediction_positive_images.notna().any():
+        md.append("## Positive test images with an empty prediction\n")
+        misses = df[df.seed == 42].pivot(index="prefix", columns="dataset", values="empty_prediction_positive_images")
+        md.append("| Model (seed 42) | Kvasir | ClinicDB |\n|---|---:|---:|")
+        for prefix, (label, *_) in MAIN.items():
+            if prefix in misses.index:
+                counts = [misses.loc[prefix].get(k) for k in (IN_DOMAIN, "clinicdb")]
+                md.append(f"| {label} | " + " | ".join(str(int(n)) if pd.notna(n) else "–" for n in counts) + " |")
+        md.append("\nPrecision is zero for an empty prediction on a positive image and one for two empty masks. "
+                  "The per-run counts for all seeds are in all_runs.csv.\n")
     report_ensemble(md, figures)
     md.append("## Figures\n")
     for folder, fname, caption in figures:

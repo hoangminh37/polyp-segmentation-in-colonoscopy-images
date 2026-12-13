@@ -32,10 +32,15 @@ def set_release(meta):
     RELEASE.labels(meta.get("version", "?"), meta.get("git_commit", "?")).set(1)
 
 
+def record_latency(model_id, latency_ms):
+    LATENCY.labels(model_id).observe(latency_ms / 1000)
+
+
 def record(pred, source):
     """Record a finished Prediction (src.inference.Prediction)."""
     REQUESTS.labels(pred.model_id, source, "ok").inc()
-    LATENCY.labels(pred.model_id).observe(pred.latency_ms / 1000)
+    if source == "api":
+        record_latency(pred.model_id, pred.latency_ms)
     AREA.labels(pred.model_id).observe(float(pred.mask.mean()))
     MAX_PROB.labels(pred.model_id).observe(float(pred.prob.max()))
     if pred.warnings:

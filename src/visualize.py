@@ -17,6 +17,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+from torch.utils.data import DataLoader, Subset
 
 from .data import PolypDataset, load_arrays, read_split
 from .metrics import batch_metrics
@@ -26,10 +27,12 @@ from .plots import output_path
 
 @torch.no_grad()
 def predict(model, dataset, device):
-    x = torch.stack([dataset[i][0] for i in range(len(dataset))])
-    y = torch.stack([dataset[i][1] for i in range(len(dataset))])
-    logits = torch.cat([model(x[i:i + 16].to(device)).float().cpu() for i in range(0, len(x), 16)])
-    return (torch.sigmoid(logits) > 0.5).squeeze(1).numpy(), batch_metrics(logits, y)["dice"].numpy()
+    masks, scores = [], []
+    for x, y in DataLoader(dataset, batch_size=16):
+        logits = model(x.to(device)).float().cpu()
+        masks.append((logits.sigmoid() > 0.5).squeeze(1))
+        scores.append(batch_metrics(logits, y)["dice"])
+    return torch.cat(masks).numpy(), torch.cat(scores).numpy()
 
 
 def main():
@@ -51,23 +54,27 @@ def main():
             names, images, masks = load_arrays(args.data_dir or cfg["data_dir"], cfg["img_size"])
             subset = None if args.data_dir else read_split(cfg["split_dir"], cfg["dataset_name"], "test")
             dataset = PolypDataset(names, images, masks, subset)
-        pred, dice = predict(model, dataset, device)
+            n = min(args.n, len(dataset))
+            if n < 1:
+                ap.error("--n and the dataset size must be positive")
+            if args.pick == "random":
+                idx = np.random.default_rng(args.seed).choice(len(dataset), size=n, replace=False)
+            else:
+                first_masks, first_scores = predict(model, dataset, device)
+                order = np.argsort(first_scores)
+                idx = (order if args.pick == "worst" else order[::-1])[:n]
+        if not preds and args.pick != "random":
+            pred, dice = first_masks[idx], first_scores[idx]
+        else:
+            pred, dice = predict(model, Subset(dataset, idx.tolist()), device)
         preds.append(pred)
         dices.append(dice)
         labels.append(Path(run).name.replace("_", " "))
 
-    order = np.argsort(dices[0])
-    if args.pick == "worst":
-        idx = order[:args.n]
-    elif args.pick == "best":
-        idx = order[::-1][:args.n]
-    else:
-        idx = np.random.default_rng(args.seed).choice(len(dataset), size=min(args.n, len(dataset)), replace=False)
-
     cols = 2 + len(preds)
     fig, axes = plt.subplots(len(idx), cols, figsize=(2.4 * cols, 2.4 * len(idx)), squeeze=False)
     for r, i in enumerate(idx):
-        panels = [dataset.images[i], dataset.masks[i]] + [p[i] for p in preds]
+        panels = [dataset.images[i], dataset.masks[i]] + [p[r] for p in preds]
         titles = ["Image", "Ground truth"] + labels
         for c, (panel, title) in enumerate(zip(panels, titles)):
             ax = axes[r, c]
@@ -76,7 +83,7 @@ def main():
             if r == 0:
                 ax.set_title(title, fontsize=9)
             if c >= 2:
-                ax.text(4, 20, f"Dice {dices[c - 2][i]:.2f}", color="yellow", fontsize=8)
+                ax.text(4, 20, f"Dice {dices[c - 2][r]:.2f}", color="yellow", fontsize=8)
     fig.tight_layout()
     dataset_label = Path(args.data_dir).name.lower() if args.data_dir else f"{cfg['dataset_name']}_test"
     out = output_path(args.runs, args.name, f"qualitative_{dataset_label}_{args.pick}.png", args.reports_dir)

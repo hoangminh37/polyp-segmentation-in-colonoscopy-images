@@ -252,20 +252,18 @@ for clinical use; do not use it to make decisions about patients.</div>"""
 MODEL_CARD_MD = """
 #### How the numbers were obtained
 - **Training data.** Kvasir-SEG: 1,000 colonoscopy frames with expert polyp masks, split 800 / 100 / 100
-  (train / validation / test). Near-duplicate frames are kept in the same split, so the test images
-  were never seen in any form during training.
+  (train / validation / test). Frames grouped by the project’s perceptual hash are assigned to the same split.
+  The split is defined at frame-group level; patient-level separation has not been verified.
 - **External test.** CVC-ClinicDB: 612 frames from a different hospital and camera, used only for
   testing. It shows how much accuracy is lost on images from another clinic.
-- **Which checkpoint ships.** Each architecture was trained with three seeds. The release contains the
-  seed with the best *validation* Dice, so the test numbers above were not used for the choice.
+- **Which checkpoint ships.** The default release selects the finished seed with the highest validation Dice for each architecture.
 - **Metrics.** Dice and IoU per image at 352 × 352, threshold 0.5, averaged over images. Values from
   papers that evaluate at full resolution are not directly comparable.
 - **Packaging.** Weights are stored in float16. Before the release was written, every file was
   re-evaluated on the test split and had to reproduce its recorded Dice (release gate).
 
 #### Known limitations
-- Every training image contains a polyp. The models have never seen a healthy colon and will often
-  mark *something* on a normal frame.
+- Every training image contains a polyp. The false-positive rate on polyp-free frames is unknown.
 - Single frames only: no use of the video context a real endoscopy system would have.
 - Images that look unlike the training set (other modalities, heavy blur, non-endoscopic photos) are
   flagged by a simple colour-statistics check, which cannot catch every case.
@@ -302,8 +300,8 @@ distributions, flagged inputs) are exposed at [`/metrics`](/metrics).
 
 # --- the interface ----------------------------------------------------------------------------
 
-def build_demo(registry):
-    examples = Examples(EXAMPLES_DIR)
+def build_demo(registry, examples_dir=EXAMPLES_DIR):
+    examples = Examples(examples_dir)
     cache = PredictionCache()
     monitoring.set_release(registry.meta)
     model_choices = [(registry.label(m), m) for m in registry.choices]
@@ -317,7 +315,7 @@ def build_demo(registry):
             except Exception:
                 monitoring.record_error(model_id, "ui")
                 raise
-            monitoring.record(finalize(raw), "ui")
+            monitoring.record_latency(model_id, raw.latency_ms)
             cache.put(key, raw)
         return raw
 
@@ -327,6 +325,7 @@ def build_demo(registry):
                     gr.DownloadButton(value=None, interactive=False))
         rgb = np.ascontiguousarray(image[..., :3]) if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
         pred = finalize(raw_for(rgb, model_id, tta), threshold, min_area)
+        monitoring.record(pred, "ui")
         truth, source = _truth(gt_upload, rgb, examples)
         scores = overlap_scores(pred.mask, truth) if truth is not None else None
 
@@ -370,6 +369,7 @@ def build_demo(registry):
             gallery.append((gt_view, "Ground truth"))
         for model_id in registry.choices:
             pred = finalize(raw_for(rgb, model_id, tta), 0.5)
+            monitoring.record(pred, "ui")
             warnings = pred.warnings
             s = overlap_scores(pred.mask, truth) if truth is not None else None
             view = render.errors(rgb, pred, truth) if truth is not None else render.overlay(rgb, pred)

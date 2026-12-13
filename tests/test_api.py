@@ -50,12 +50,13 @@ def test_predict_mask_png(client):
 
 
 @pytest.mark.parametrize("params,payload,status", [
+    ({}, b"", 415),
     ({}, b"not an image", 415),
     ({"model": "unknown"}, None, 404),
     ({"threshold": 1.5}, None, 422),
 ])
 def test_bad_requests(client, params, payload, status):
-    r = client.post("/api/v1/predict", params=params, files={"file": ("x.png", payload or _png(), "image/png")})
+    r = client.post("/api/v1/predict", params=params, files={"file": ("x.png", _png() if payload is None else payload, "image/png")})
     assert r.status_code == status
 
 
