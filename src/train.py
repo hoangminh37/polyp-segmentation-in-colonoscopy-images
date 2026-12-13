@@ -74,7 +74,10 @@ def main():
     seed_everything(cfg["seed"])
     device = get_device(cfg["device"])
     run_dir = Path(cfg["out_dir"]) / cfg["name"]
-    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError as exc:
+        raise SystemExit(f"Run already exists: {run_dir}. Choose a new --name or archive the existing run.") from exc
     (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
 
     names, images, masks = load_arrays(cfg["data_dir"], cfg["img_size"])

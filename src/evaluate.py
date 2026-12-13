@@ -29,9 +29,12 @@ def evaluate_loader(model, loader, device, loss_fn=None, threshold=0.5):
     model.eval()
     per_image = {m: [] for m in METRICS}
     loss_sum, seen = 0.0, 0
+    missed = 0
     for x, y in loader:
         x, y = x.to(device), y.to(device)
         logits = model(x).float()
+        empty = ~(logits.sigmoid() > threshold).flatten(1).any(1)
+        missed += int((empty & y.flatten(1).any(1)).sum().item())
         if loss_fn is not None:
             loss_sum += loss_fn(logits, y).item() * len(x)
         seen += len(x)
@@ -40,7 +43,7 @@ def evaluate_loader(model, loader, device, loss_fn=None, threshold=0.5):
     mean = {m: sum(v) / len(v) for m, v in per_image.items()}
     if loss_fn is not None:
         mean["loss"] = loss_sum / seen
-    return {"mean": mean, "per_image": per_image}
+    return {"mean": mean, "per_image": per_image, "empty_prediction_positive_images": missed}
 
 
 def _sync(device):
@@ -85,6 +88,7 @@ def evaluate_run(run_dir, data_dir=None, name=None, device=None, threshold=0.5):
         "dataset": name,
         "num_images": len(dataset),
         "threshold": threshold,
+        "empty_prediction_positive_images": result["empty_prediction_positive_images"],
         "mean": result["mean"],
         "params_millions": count_params(model) / 1e6,
         "latency_ms": {device.type: measure_latency(model, cfg["img_size"], device)},
@@ -93,12 +97,15 @@ def evaluate_run(run_dir, data_dir=None, name=None, device=None, threshold=0.5):
     if device.type != "cpu":
         cpu_model = model.to("cpu")
         summary["latency_ms"]["cpu"] = measure_latency(cpu_model, cfg["img_size"], torch.device("cpu"), 3, 15)
-    (run_dir / f"metrics_{name}.json").write_text(json.dumps(summary, indent=2))
     with open(run_dir / f"per_image_{name}.csv", "w", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["image", *METRICS])
         for i, image_name in enumerate(dataset.names):
             writer.writerow([image_name, *(f"{result['per_image'][m][i]:.4f}" for m in METRICS)])
+    metric_path = run_dir / f"metrics_{name}.json"
+    tmp = metric_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(summary, indent=2))
+    tmp.replace(metric_path)
     return summary
 
 

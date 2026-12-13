@@ -73,7 +73,12 @@ def create_app(model_dir=MODEL_DIR, warmup=None):
         data = await file.read(MAX_UPLOAD + 1)
         if len(data) > MAX_UPLOAD:
             raise HTTPException(413, f"Image larger than {MAX_UPLOAD // 2**20} MB")
-        bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if not data:
+            raise HTTPException(415, "Empty image upload.")
+        try:
+            bgr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        except cv2.error as exc:
+            raise HTTPException(415, "Could not decode the uploaded image.") from exc
         if bgr is None:
             raise HTTPException(415, "Could not decode the upload as an image (JPEG, PNG, BMP, TIFF, WebP).")
         if model not in registry.choices:
@@ -111,9 +116,10 @@ def create_app(model_dir=MODEL_DIR, warmup=None):
                         headers={"X-Polyp-Area-Pct": f"{pred.area_pct:.3f}", "X-Model": pred.model_id,
                                  "X-Latency-Ms": f"{pred.latency_ms:.1f}"})
 
-    demo = build_demo(registry)
+    examples_dir = registry.dir / registry.meta["examples"] if "examples" in registry.meta else EXAMPLES_DIR
+    demo = build_demo(registry, examples_dir)
     demo.queue(default_concurrency_limit=2)
-    return gr.mount_gradio_app(api, demo, path="/", theme=THEME, css=css(), allowed_paths=[str(EXAMPLES_DIR)],
+    return gr.mount_gradio_app(api, demo, path="/", theme=THEME, css=css(), allowed_paths=[str(examples_dir)],
                                footer_links=["api", "settings"])
 
 

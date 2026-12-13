@@ -13,6 +13,6 @@ def batch_metrics(logits, target, threshold=0.5, eps=1e-7):
     return {
         "dice": (2 * tp + eps) / (2 * tp + fp + fn + eps),
         "iou": (tp + eps) / (tp + fp + fn + eps),
-        "precision": (tp + eps) / (tp + fp + eps),
+        "precision": torch.where(tp + fp > 0, tp / (tp + fp).clamp_min(1), (fn == 0).float()),
         "recall": (tp + eps) / (tp + fn + eps),
     }

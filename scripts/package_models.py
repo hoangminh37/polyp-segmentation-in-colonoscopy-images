@@ -19,9 +19,13 @@ example images with their ground-truth masks to app/examples/.
 import argparse
 import json
 import shutil
+from contextlib import contextmanager
 import subprocess
 import sys
 import time
+import tempfile
+import os
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +37,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from src.config import with_defaults  # noqa: E402
-from src.inference import REGISTRY_FILE, Registry, image_features, sha256  # noqa: E402
+from src.inference import REGISTRY_FILE, Registry, image_features, predict_raw, sha256  # noqa: E402
 from src.models import build_model, count_params, get_device  # noqa: E402
 
 MODELS = {  # prefix -> (label, short name)
@@ -83,7 +87,7 @@ def model_card(prefix, run_dir, file, out):
         metrics[m["dataset"]] = {k: round(v, 4) for k, v in m["mean"].items()} | {"images": m["num_images"]}
     recorded = json.loads((run_dir / "metrics_kvasir_test.json").read_text())
     label, short = MODELS.get(prefix, (prefix, prefix))
-    return {
+    return cfg, {
         "id": prefix, "label": label, "short": short, "file": file, "sha256": sha256(out / file),
         "size_mb": round((out / file).stat().st_size / 2**20, 1),
         "source_run": run_dir.name, "epoch": ckpt.get("epoch"), "val_dice": round(ckpt["val_dice"], 4),
@@ -111,51 +115,64 @@ def input_stats(cfg):
             "z_limit": 4.0, "images": len(feats)}
 
 
-def evaluation_sets(cfg):
+def release_gate(registry, cards, ensemble, tolerance, cfg):
+    """Check each shipped model and measure the ensemble in bounded-size batches."""
     from experiments import EXTERNAL_DATASETS
-    from src.data import PolypDataset, load_arrays, read_split
-    names, images, masks = load_arrays(cfg["data_dir"], cfg["img_size"])
-    sets = {"kvasir_test": PolypDataset(names, images, masks, read_split(cfg["split_dir"], cfg["dataset_name"], "test"))}
-    for name, path in EXTERNAL_DATASETS.items():
-        if (ROOT / path).exists():
-            sets[name] = PolypDataset(*load_arrays(path, cfg["img_size"]))
-    return {k: (torch.stack([d[i][0] for i in range(len(d))]), torch.stack([d[i][1] for i in range(len(d))]))
-            for k, d in sets.items()}
+    from torch.utils.data import DataLoader
 
+    from src.data import list_pairs, read_split
+    from src.ensemble import datasets, predict_probs, score
 
-def release_gate(registry, cards, ensemble, tolerance):
-    """Re-evaluate the stored files; return ensemble metrics. Exits on a regression."""
-    from src.ensemble import predict_probs, score
-    sets = evaluation_sets(with_defaults({}))
-    x, y = sets["kvasir_test"]
-    failed = False
-    for card in cards:
-        dice = score(predict_probs(registry.model(card["id"]), x, registry.device, tta=False), y)["dice"]
-        recorded = card["metrics"]["kvasir_test"]["dice"]
-        ok = abs(dice - recorded) <= tolerance
-        failed |= not ok
-        print(f"  gate {card['id']:<20} recorded Dice {recorded:.4f}  packaged {dice:.4f}  {'ok' if ok else 'FAIL'}")
-    if failed:
-        sys.exit(f"Release gate failed: a packaged model does not reproduce its recorded Dice (±{tolerance}).")
+    test_id = read_split(cfg["split_dir"], cfg["dataset_name"], "test")[0]
+    frame = next(image for stem, image, _ in list_pairs(cfg["data_dir"]) if stem == test_id)
+    rgb = cv2.cvtColor(cv2.imread(str(frame)), cv2.COLOR_BGR2RGB)
+    in_domain = f"{cfg['dataset_name']}_test"
     results = {}
-    if len(ensemble) > 1:
-        for name, (x, y) in sets.items():
-            for tta in (False, True):
-                probs = sum(predict_probs(registry.model(m), x, registry.device, tta).float() for m in ensemble)
-                m = score(probs / len(ensemble), y)
-                results.setdefault(name, {})["tta" if tta else "plain"] = {k: round(v, 4) for k, v in m.items()}
-            print(f"  ensemble on {name}: Dice {results[name]['plain']['dice']:.4f}, "
-                  f"with TTA {results[name]['tta']['dice']:.4f}")
+    for name, dataset in datasets(cfg, EXTERNAL_DATASETS if len(ensemble) > 1 else {}):
+        dice_sums = {c["id"]: 0.0 for c in cards}
+        ensemble_totals = {"plain": {}, "tta": {}}
+        for batch, (x, y) in enumerate(DataLoader(dataset, batch_size=16)):
+            plain = []
+            for card in cards:
+                model_id = card["id"]
+                if name != in_domain and model_id not in ensemble:
+                    continue
+                model = registry.model(model_id)
+                probs = predict_probs(model, x, registry.device, tta=False)
+                if name == in_domain:
+                    dice_sums[model_id] += score(probs, y)["dice"] * len(y)
+                    if batch == 0:
+                        with torch.inference_mode():
+                            reference = model(x[:1].to(registry.device)).float().sigmoid()[0, 0].cpu().numpy()
+                        expected = cv2.resize(reference, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
+                        served = predict_raw(registry, rgb, model_id).prob
+                        if not np.allclose(served, expected, atol=0.001, rtol=0.001):
+                            raise ValueError(f"Serving preprocessing differs from evaluation for {model_id}")
+                if model_id in ensemble:
+                    plain.append(probs.float())
+            if len(ensemble) > 1:
+                flipped = [predict_probs(registry.model(m), x, registry.device, tta=True).float() for m in ensemble]
+                for mode, predictions in (("plain", plain), ("tta", flipped)):
+                    totals = ensemble_totals[mode]
+                    for key, value in score(sum(predictions) / len(predictions), y).items():
+                        totals[key] = totals.get(key, 0.0) + value * len(y)
+        if name == in_domain:
+            for card in cards:
+                actual = dice_sums[card["id"]] / len(dataset)
+                expected_dice = card["metrics"][name]["dice"]
+                print(f"  gate {card['id']}: recorded {expected_dice:.4f}, packaged {actual:.4f}", flush=True)
+                if abs(actual - expected_dice) > tolerance:
+                    raise ValueError(f"Release gate failed for {card['id']}: Dice difference exceeds {tolerance}")
+        if len(ensemble) > 1:
+            results[name] = {mode: {k: round(v / len(dataset), 4) for k, v in totals.items()}
+                             for mode, totals in ensemble_totals.items()}
     return results
 
 
-def pick_examples(card, cfg, out_dir):
+def pick_examples(card, cfg, out_dir, run):
     """Copy a few test images with their masks, chosen to show typical, hard and external cases."""
     import pandas as pd
     from src.data import list_pairs
-    run = ROOT / "runs" / card["source_run"]
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
     (out_dir / "images").mkdir(parents=True)
     (out_dir / "masks").mkdir()
 
@@ -171,6 +188,8 @@ def pick_examples(card, cfg, out_dir):
     df = pd.read_csv(run / "per_image_kvasir_test.csv", dtype={"image": str})
     df[["area", "parts"]] = [components(kvasir[s][1]) for s in df["image"]]
     good = df[df["dice"] >= 0.85]
+    if good.empty:
+        good = df
     picks = [
         (good.sort_values("area").iloc[0], "Small polyp"),
         (good.iloc[(good["area"] - good["area"].median()).abs().argsort().iloc[0]], "Typical polyp"),
@@ -186,8 +205,8 @@ def pick_examples(card, cfg, out_dir):
             chosen.append((row["image"], label, note, "Kvasir-SEG test split", kvasir))
 
     clinic_csv = run / "per_image_clinicdb.csv"
-    if clinic_csv.exists():
-        from experiments import EXTERNAL_DATASETS
+    from experiments import EXTERNAL_DATASETS
+    if clinic_csv.exists() and (ROOT / EXTERNAL_DATASETS["clinicdb"]).is_dir():
         clinic = {s: (i, m) for s, i, m in list_pairs(ROOT / EXTERNAL_DATASETS["clinicdb"])}
         cd = pd.read_csv(clinic_csv, dtype={"image": str})
         cd = cd[cd["image"].isin(clinic)]
@@ -246,35 +265,104 @@ def main():
     ap.add_argument("--examples-only", action="store_true", help="only re-pick the example images of the current release")
     args = ap.parse_args()
 
-    out = Path(args.out)
-    if args.dummy:
-        print(f"Dummy release written to {build_dummy_release(out)}")
-        return
-    if args.examples_only:
-        meta = json.loads((out / REGISTRY_FILE).read_text())
-        card = next(c for c in meta["models"] if c["id"] == meta["default"])
-        examples = pick_examples(card, with_defaults({}), Path(args.examples_dir))
-        print("\n".join(f"{e['label']:<16} {e['image']}  ({e['note']})" for e in examples))
-        return
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    dest = Path(args.out)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest, prefix=".staging-") as tmp:
+        stage = Path(tmp)
+        if args.dummy:
+            build_dummy_release(stage)
+        elif args.examples_only:
+            registry = Registry(dest)
+            card = registry.cards[registry.default]
+            cfg = torch.load(dest / card["file"], map_location="cpu", weights_only=True)["cfg"]
+            pick_examples(card, with_defaults(cfg), stage / "examples", Path(args.runs_dir) / card["source_run"])
+            (stage / REGISTRY_FILE).write_text(json.dumps(registry.meta, indent=2))
+        else:
+            build_release(args, stage)
+        publish(stage, dest, Path(args.examples_dir), args.examples_only)
+    print(f"Published release in {dest}")
 
+
+def atomic_json(path, data):
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(data, tmp, indent=2)
+        tmp_path.replace(path)
+    finally:
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def publication_lock(dest):
+    with (dest / ".publish.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def publish(stage, dest, examples_dir, examples_only=False):
+    # Immutable assets let running services finish requests using their original registry.
+    version = uuid.uuid4().hex
+    assets = Path("versions") / version
+    meta = json.loads((stage / REGISTRY_FILE).read_text())
+    base_meta = dict(meta)
+    if not examples_only:
+        for card in meta["models"]:
+            card["file"] = str(assets / card["file"])
+    if (stage / "examples").exists():
+        meta["examples"] = str(assets / "examples")
+        # Keep the standalone examples directory usable by older clients.
+        examples_dir.mkdir(parents=True, exist_ok=True)
+        export = examples_dir / version
+        shutil.copytree(stage / "examples", export)
+        entries = json.loads((export / "examples.json").read_text())
+        for entry in entries:
+            for key in ("image", "mask"):
+                entry[key] = str(Path(version) / entry[key])
+    (dest / assets.parent).mkdir(exist_ok=True)
+    active = dest / REGISTRY_FILE
+    with publication_lock(dest):
+        if examples_only and json.loads(active.read_text()) != base_meta:
+            raise ValueError("The active release changed while picking examples. Retry against the new release.")
+        if active.exists():
+            (stage / "previous-registry.json").write_bytes(active.read_bytes())
+        (stage / REGISTRY_FILE).write_text(json.dumps(meta, indent=2))
+        stage.rename(dest / assets)
+        if "examples" in meta and (dest / assets / "examples").is_dir():
+            atomic_json(examples_dir / "examples.json", entries)
+        atomic_json(active, meta)
+
+
+def build_release(args, out):
     cards = []
+    configs = []
     for prefix in args.models:
         run_dir = pick_run(Path(args.runs_dir), prefix, args.seed)
-        cards.append(model_card(prefix, run_dir, f"{prefix}.pt", out))
-        c = cards[-1]
+        cfg, c = model_card(prefix, run_dir, f"{prefix}.pt", out)
+        configs.append(cfg)
+        cards.append(c)
         print(f"{prefix:<20} <- {run_dir.name:<24} val Dice {c['val_dice']:.4f}  "
               f"test Dice {c['metrics']['kvasir_test']['dice']:.4f}  {c['size_mb']} MB")
     ensemble = [m for m in args.ensemble if m in args.models]
-    cfg = with_defaults({})
+    cfg = configs[0]
+    for other in configs[1:]:
+        for key in ("dataset_name", "data_dir", "split_dir", "img_size"):
+            if other[key] != cfg[key]:
+                raise ValueError(f"Incompatible {key} across packaged runs")
     meta = {
         "version": time.strftime("%Y.%m.%d"), "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "git_commit": git_version(), "torch": torch.__version__,
         "models": cards, "default": args.default if args.default in args.models else args.models[-1],
         "ensemble": {"members": ensemble, "metrics": {}},
-        "evaluation": "Dice/IoU/precision/recall per image at 352×352, threshold 0.5, averaged over images",
+        "evaluation": f"Per-image scores at {cfg['img_size']}×{cfg['img_size']}, threshold 0.5; empty prediction on positive target scores precision 0",
         "input_stats": input_stats(cfg),
     }
     (out / REGISTRY_FILE).write_text(json.dumps(meta, indent=2))
@@ -282,12 +370,12 @@ def main():
     if not args.skip_gate:
         print("Release gate (re-evaluating the packaged files):")
         registry = Registry(out, device=get_device())
-        meta["ensemble"]["metrics"] = release_gate(registry, cards, ensemble, args.tolerance)
+        meta["ensemble"]["metrics"] = release_gate(registry, cards, ensemble, args.tolerance, cfg)
         meta["gate"] = {"passed": True, "tolerance": args.tolerance}
         (out / REGISTRY_FILE).write_text(json.dumps(meta, indent=2))
 
     default_card = next(c for c in cards if c["id"] == meta["default"])
-    examples = pick_examples(default_card, cfg, Path(args.examples_dir))
+    examples = pick_examples(default_card, cfg, out / "examples", Path(args.runs_dir) / default_card["source_run"])
     total = sum(c["size_mb"] for c in cards)
     print(f"\nRelease {meta['version']} ({meta['git_commit']}): {len(cards)} models, {total:.0f} MB -> {out}/")
     print(f"{len(examples)} example images with masks -> {args.examples_dir}/")

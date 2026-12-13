@@ -48,3 +48,13 @@ def test_models_output_one_logit_per_pixel(cfg):
         out = model(torch.randn(2, 3, 64, 64))
     assert out.shape == (2, 1, 64, 64)
     assert count_params(model) > 0
+
+
+@pytest.mark.parametrize("has_target,expected", [(False, 1.0), (True, 0.0)])
+def test_empty_precision_matches_serving(has_target, expected):
+    from src.inference import overlap_scores
+
+    target = torch.full((1, 1, 4, 4), float(has_target))
+    logits = torch.full_like(target, -20)
+    assert batch_metrics(logits, target)["precision"].item() == expected
+    assert overlap_scores(logits[0, 0].numpy() > 0, target[0, 0].numpy())["precision"] == expected

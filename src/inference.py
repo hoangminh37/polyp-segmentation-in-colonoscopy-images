@@ -256,4 +256,4 @@ def overlap_scores(mask, truth):
     tp, fp, fn = (p & t).sum(), (p & ~t).sum(), (~p & t).sum()
     eps = 1e-7
     return {"dice": (2 * tp + eps) / (2 * tp + fp + fn + eps), "iou": (tp + eps) / (tp + fp + fn + eps),
-            "precision": (tp + eps) / (tp + fp + eps), "recall": (tp + eps) / (tp + fn + eps)}
+            "precision": float(tp / (tp + fp)) if tp + fp else float(fn == 0), "recall": (tp + eps) / (tp + fn + eps)}

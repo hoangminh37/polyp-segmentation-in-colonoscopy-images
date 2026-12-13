@@ -2,7 +2,7 @@
 
 Binary segmentation of polyps on [Kvasir-SEG](https://datasets.simula.no/kvasir-seg/) (1,000 images).
 The project climbs a ladder from a U-Net written from scratch to transfer learning and advanced
-architectures, ablates architecture choices, losses, optimizers and LR schedules, tests
+architectures, defines controlled comparisons of losses and architecture settings, compares optimizer recipes and LR schedules, tests
 generalisation on an external hospital's images, and ships the models as a Gradio demo and REST API in Docker, with
 experiment tracking, monitoring, tests and CI.
 
@@ -13,6 +13,8 @@ experiment tracking, monitoring, tests and CI.
 | Baseline CNN | U-Net | ResNet-34, ImageNet | 24.4M |
 | Advanced CNN | DeepLabV3+ (ASPP) | ResNet-34, ImageNet | 22.4M |
 | Transformer | SegFormer | MiT-B2, ImageNet | 24.7M |
+
+[Giải thích project bằng tiếng Việt](docs/GIAI_THICH_PROJECT.md) covers the data flow, model architectures, training, evaluation and demo.
 
 ## Setup
 
@@ -50,9 +52,11 @@ done; cd ../../..
 python -m src.train --config configs/custom_unet.yaml
 python -m src.train --config configs/unet_resnet34.yaml
 python -m src.train --config configs/unet_resnet34.yaml --loss tversky --seed 1
-python -m src.train --config configs/custom_unet.yaml --no-skip --norm group
+python -m src.train --config configs/custom_unet.yaml --no-skip --norm group --name custom_unet_noskip_group_s42
 python -m src.train --config configs/unet_resnet34.yaml --epochs 2 --name smoke   # quick check
 ```
+
+A run name identifies one experiment. Training refuses an existing run directory; choose a fresh name for another configuration or archive an interrupted run before restarting it.
 
 Every option is listed with its meaning in `DEFAULTS` in `src/config.py`. The defaults are 352×352
 input, batch 16, 40 epochs, AdamW (lr 1e-4, weight decay 1e-2), cosine schedule, BCE + Dice loss
@@ -72,7 +76,7 @@ set a `metrics_<dataset>.json` and a `per_image_<dataset>.csv`.
 
 ## Run the experiment grid
 
-All runs are defined in `scripts/experiments.py`, in four groups:
+The [generated report](reports/summary.md) records completed results. The grid below describes the full experimental design. All runs are defined in `scripts/experiments.py`, in four groups:
 
 | Group | What changes | Runs |
 |---|---|---|
@@ -95,6 +99,13 @@ different groups on Kaggle/Colab and copy the `runs/<name>/` folders back.
 
 ## Report
 
+All 33 planned runs completed 40 epochs and were evaluated on the Kvasir test split and CVC-ClinicDB.
+Across three seeds, ImageNet pretraining raised U-Net R34 mean Dice from 0.8491 to 0.8994 on Kvasir
+and from 0.7162 to 0.8171 on ClinicDB. SegFormer B2 had the highest mean Dice among the five main
+models (0.9190 and 0.8617). DeepLabV3+ took about 52 ms per image on CPU versus 237 ms for SegFormer.
+The [full results](reports/summary.md) include the paired interval for their Kvasir Dice difference,
+all three seed-42 ablation tables and counts of missed positive frames.
+
 ```bash
 python -m src.ensemble --runs runs/unet_r34_s42 runs/deeplabv3plus_r34_s42 runs/segformer_b2_s42
 python scripts/make_report.py
@@ -112,7 +123,7 @@ without training. `make_report.py` reads every finished run and writes:
 | `reports/ensemble/` | TTA and ensemble results |
 
 Metrics are Dice, IoU, precision and recall at threshold 0.5, computed **per image at 352×352 and
-averaged over images**. Single-run tools: `python -m src.evaluate --run runs/<name> [--data-dir ...]`,
+averaged over images**. An empty prediction on a positive image has precision zero. Two empty masks have precision one. Counts of missed positive images are in the report and per-run metrics. Single-run tools: `python -m src.evaluate --run runs/<name> [--data-dir ...]`,
 `python -m src.visualize --runs runs/<name> --pick worst`, `python -m src.plots runs/<name>`.
 
 ## Demo and API
@@ -124,12 +135,14 @@ python -m app.server                  # http://127.0.0.1:7860
 
 `package_models.py` turns finished runs into a **release**: for each architecture it takes the seed
 with the best *validation* Dice, stores the weights in float16 with a SHA-256 checksum, and writes
-`checkpoints/registry.json` with each model's test metrics, latency and source run. Before writing,
+`checkpoints/registry.json` with each model's test metrics, latency and source run. Before publishing the new registry,
 a **release gate** re-evaluates every stored file on the Kvasir test split and stops if its Dice
 differs from the recorded one by more than 0.005 (measured: ≤ 0.0001 after the float16 conversion).
-It also measures the ensemble, records colour statistics of the training images for the input
-check, and picks example images (small, typical, large, two polyps, a failure case, ClinicDB) with
-their ground-truth masks.
+For every model the gate also compares the served probability map on a raw test frame with the offline
+evaluation path. The packager measures the ensemble, records training image colour statistics and picks
+example frames with ground-truth masks. Model files and examples live in immutable version directories.
+Publishing replaces the active registry atomically. Each subsequent version retains the previous manifest
+as `previous-registry.json` for rollback.
 
 The interface (Gradio, `app/app.py`):
 
@@ -175,7 +188,7 @@ pinned in `requirements-serve.txt`. `make help` lists the shortcuts.
 | Serving | FastAPI + Gradio in one process; input validation (type, size, decodability); models loaded once and warmed up. |
 | Monitoring | `/metrics` for Prometheus: requests, errors, model time per model, and two *output* distributions (predicted area, peak probability) plus the share of flagged inputs, which reveal input drift without labels. Grafana dashboard provisioned from `deploy/`. |
 | Load / drift test | `scripts/load_test.py <image folder>` reports throughput and latency percentiles; `--drift` sends non-endoscopic images so the drift panels react. |
-| Tests and CI | `pytest` (35 tests: metrics, losses, model shapes, inference, checksums, API) runs without the dataset on a tiny random release. GitHub Actions runs lint and tests, then builds the image, starts it and checks `/health` and a prediction. |
+| Tests and CI | `pytest` (metrics, losses, model shapes, inference, checksums, the API and workflow regressions) runs without the dataset on a tiny random release. GitHub Actions runs lint and tests, then builds the image, starts it and checks `/health` and a prediction. |
 
 Measured in the container on a MacBook M4 (CPU, ClinicDB frames, 2 concurrent clients):
 SegFormer about 4.8 requests/s, p95 latency 0.53 s.
@@ -184,9 +197,8 @@ SegFormer about 4.8 requests/s, p95 latency 0.53 s.
 
 - Every Kvasir-SEG image contains a polyp, so the model has never seen a negative image and
   can produce false positives on healthy colon frames.
-- With 100 test images, differences of about one Dice point between models are within noise;
-  compare using mean ± std over seeds.
-- Ablations use one seed, so small differences there are not conclusive.
+- The main table gives variation over training seeds. The paired image-bootstrap interval in the report quantifies sampling variability across the 100 test frames for the SegFormer–DeepLabV3+ difference.
+- Ablations compare seed 42 with its matching baseline. Optimizer recipes change learning rate and weight decay alongside the optimizer, so their differences describe the whole recipe.
 - Metrics are computed on resized 352×352 masks, not at the original resolution, so they are
   not directly comparable with papers that evaluate at full size.
 
